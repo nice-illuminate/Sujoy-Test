@@ -1,0 +1,373 @@
+--- a/src/lib/registry/components/view-ai-agent-utils.ts	2026-07-03 19:04:15.756040000 +0530
++++ b/src/lib/registry/components/view-ai-agent-utils.ts	2026-07-03 19:04:34.489534600 +0530
+@@ -7,11 +7,24 @@
+   Tool,
+   ToolParameter,
+ } from '@/services/agentic-flow-types';
++import type { CognigyProject } from '@/services/cognigy-projects-service';
+ import type { AgentFlowNode } from './flow-view/flow-view-types';
+ 
+ export type DisplayStatus = 'Published' | 'Failed' | 'Draft';
+ 
+ /**
++ * CSA-86274 AC-1 (access-determination logic): a published version is
++ * accessible to the current user iff its project is present in the set of
++ * AI Agents projects the user belongs to. Matches by `projectId`, not
++ * `projectName` — names aren't guaranteed unique/stable. Evaluated
++ * independently per version, since a single agent can be published across
++ * several different projects.
++ */
++export function hasProjectAccess(projectId: string, myProjects: CognigyProject[]): boolean {
++  return myProjects.some((p) => p.projectId === projectId);
++}
++
++/**
+  * Format an ISO 8601 datetime string (e.g. createdMetadata.createdOn) into
+  * the View AI Agent header's display format: "Oct 30, 2025  4:24 PM".
+  * Returns "" for undefined / empty / unparseable input so callers can pass
+--- a/src/lib/registry/components/view-ai-agent-published-versions.tsx	2026-07-03 19:04:16.821754700 +0530
++++ b/src/lib/registry/components/view-ai-agent-published-versions.tsx	2026-07-03 19:12:35.647911500 +0530
+@@ -1,7 +1,7 @@
+ 'use client';
+ 
+ import { useState } from 'react';
+-import { ChevronDown, ChevronUp, Eye, ExternalLink } from 'lucide-react';
++import { AlertTriangle, ChevronDown, ChevronUp, Eye, ExternalLink } from 'lucide-react';
+ import {
+   Button,
+   DropdownMenu,
+@@ -10,15 +10,45 @@
+   DropdownMenuLabel,
+   DropdownMenuSeparator,
+   DropdownMenuTrigger,
++  Tooltip,
++  TooltipContent,
++  TooltipTrigger,
+ } from '@nice/cognigy-ui-component-library';
+ import type { PublishedMetadata } from '@/services/agentic-flow-types';
+-import { formatCreatedOn } from './view-ai-agent-utils';
++import type { CognigyProject } from '@/services/cognigy-projects-service';
++import { formatCreatedOn, hasProjectAccess } from './view-ai-agent-utils';
++
++// CSA-86274 AC-2/AC-3/AC-5: generic message — no project name. CSA-88385
++// (dependent, advanced story) swaps this for a per-version message that
++// interpolates `v.projectName` (already present on PublishedMetadata, so no
++// new lookup is needed when that story is picked up).
++const NO_ACCESS_TOOLTIP = "You don't have access to this AI Agent — ask a project owner to add you.";
++// CSA-86274 AC-7: fail-open — the membership check itself couldn't complete.
++const UNVERIFIED_TOOLTIP = "Couldn't verify your AI Agents access — the link may not work.";
++// CSA-86274 AC-6: shown inside the dropdown when none of the versions' projects are accessible.
++const NO_ACCESS_ANY = "You don't have access to any of these AI Agents.";
+ 
+ interface PublishedVersionsChipProps {
+   versions: PublishedMetadata[];
++  /**
++   * The current user's AI Agents project memberships — the same list
++   * `ViewAIAgent` already fetches via `fetchCognigyProjects()` to populate the
++   * Project Name dropdown (CSA-86274 AC-6 in the ticket: reuse, don't refetch).
++   */
++  myProjects: CognigyProject[];
++  /**
++   * True when the membership fetch itself failed (network/API error) — NOT
++   * true just because `myProjects` is empty. CSA-86274 AC-7: fail open in
++   * this case rather than treating an unknown state as "no access".
++   */
++  membershipCheckFailed?: boolean;
+ }
+ 
+-export function PublishedVersionsChip({ versions }: Readonly<PublishedVersionsChipProps>) {
++export function PublishedVersionsChip({
++  versions,
++  myProjects,
++  membershipCheckFailed = false,
++}: Readonly<PublishedVersionsChipProps>) {
+   const [open, setOpen] = useState(false);
+ 
+   if (versions.length === 0) return null;
+@@ -27,17 +57,79 @@
+     "h-7 px-2 py-1 inline-flex items-center gap-1 text-sm font-normal text-[#126BCE] hover:bg-transparent hover:text-[#126BCE] [font-family:'Geist',sans-serif]";
+ 
+   if (versions.length === 1) {
+-    const url = versions[0].cognigyAgentUrl;
++    const v = versions[0];
++    const hasUrl = Boolean(v.cognigyAgentUrl);
++    const hasAccess = hasProjectAccess(v.projectId, myProjects);
++
++    const openLink = () => {
++      if (hasUrl) window.open(v.cognigyAgentUrl, '_blank', 'noopener,noreferrer');
++    };
++
++    // AC-7: fail-open — stay enabled (still gated on hasUrl, unchanged from
++    // today), but flag as unverified rather than silently disabling.
++    if (membershipCheckFailed) {
++      return (
++        <span className="inline-flex items-center gap-2">
++          <Button
++            type="button"
++            variant="ghost"
++            className={buttonClassName}
++            aria-label="Open published AI agent"
++            disabled={!hasUrl}
++            onClick={openLink}
++          >
++            <ExternalLink className="h-4 w-4" />
++            <span className="[font-family:'Geist',sans-serif]">Open published AI agent</span>
++          </Button>
++          <Tooltip>
++            <TooltipTrigger asChild>
++              <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-600">
++                <AlertTriangle className="h-3.5 w-3.5" />
++                Unverified access
++              </span>
++            </TooltipTrigger>
++            <TooltipContent className="max-w-[300px]">{UNVERIFIED_TOOLTIP}</TooltipContent>
++          </Tooltip>
++        </span>
++      );
++    }
++
++    // AC-2: user lacks access to this version's project → disabled + tooltip.
++    // Span wrapper matches the existing empty-projects pattern in
++    // view-ai-agent-header.tsx (disabled elements don't reliably fire pointer
++    // events for the tooltip trigger in Chromium).
++    if (hasUrl && !hasAccess) {
++      return (
++        <Tooltip>
++          <TooltipTrigger asChild>
++            <span aria-label={NO_ACCESS_TOOLTIP}>
++              <Button
++                type="button"
++                variant="ghost"
++                className={`${buttonClassName} pointer-events-none opacity-50`}
++                aria-label="Open published AI agent"
++                disabled
++              >
++                <ExternalLink className="h-4 w-4" />
++                <span className="[font-family:'Geist',sans-serif]">Open published AI agent</span>
++              </Button>
++            </span>
++          </TooltipTrigger>
++          <TooltipContent className="max-w-[300px]">{NO_ACCESS_TOOLTIP}</TooltipContent>
++        </Tooltip>
++      );
++    }
++
++    // AC-1: has access (or hasUrl is false, which is the existing out-of-scope
++    // behavior this story doesn't change).
+     return (
+       <Button
+         type="button"
+         variant="ghost"
+         className={buttonClassName}
+         aria-label="Open published AI agent"
+-        disabled={!url}
+-        onClick={() => {
+-          if (url) window.open(url, '_blank', 'noopener,noreferrer');
+-        }}
++        disabled={!hasUrl}
++        onClick={openLink}
+       >
+         <ExternalLink className="h-4 w-4" />
+         <span className="[font-family:'Geist',sans-serif]">Open published AI agent</span>
+@@ -46,26 +138,85 @@
+   }
+ 
+   const label = `Published Versions (${versions.length})`;
++  // AC-3: the trigger always renders and always opens — access is gated
++  // per-row (AC-4), never at the trigger, even when no row is accessible (AC-6).
++  const anyAccess = versions.some((v) => hasProjectAccess(v.projectId, myProjects));
+ 
+   return (
+-    <DropdownMenu open={open} onOpenChange={setOpen}>
+-      <DropdownMenuTrigger asChild>
+-        <Button type="button" variant="ghost" className={buttonClassName} aria-label={label}>
+-          <ExternalLink className="h-4 w-4" />
+-          <span className="[font-family:'Geist',sans-serif]">Open published AI agent</span>
+-          {open ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+-        </Button>
+-      </DropdownMenuTrigger>
+-      <DropdownMenuContent align="start" sideOffset={4} className="w-64 bg-white">
++    <span className="inline-flex items-center gap-2">
++      <DropdownMenu open={open} onOpenChange={setOpen}>
++        <DropdownMenuTrigger asChild>
++          <Button type="button" variant="ghost" className={buttonClassName} aria-label={label}>
++            <ExternalLink className="h-4 w-4" />
++            <span className="[font-family:'Geist',sans-serif]">Open published AI agent</span>
++            {open ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
++          </Button>
++        </DropdownMenuTrigger>
++        <DropdownMenuContent align="start" sideOffset={4} className="w-64 bg-white">
++        {/* AC-6: no version's project is accessible — summary line, rows below still list every version. */}
++        {!membershipCheckFailed && !anyAccess && (
++          <div className="flex items-start gap-1.5 px-3 py-2 text-xs font-medium text-amber-600">
++            <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
++            <span>{NO_ACCESS_ANY}</span>
++          </div>
++        )}
+         <DropdownMenuLabel className="text-sm [font-family:'Geist',sans-serif]">
+           {label}
+         </DropdownMenuLabel>
+         <DropdownMenuSeparator className="h-px bg-gray-200 mx-0" />
+         {versions.map((v, idx) => {
+           const hasUrl = Boolean(v.cognigyAgentUrl);
++          const hasAccess = hasProjectAccess(v.projectId, myProjects);
++          const key = `${v.publishedDatetimeUTC}-${v.projectId}-${idx}`;
++
++          // AC-7: fail-open row — same eye icon as today, no text label added,
++          // stays clickable (still gated on hasUrl, unchanged from today).
++          if (membershipCheckFailed) {
++            return (
++              <DropdownMenuItem
++                key={key}
++                disabled={!hasUrl}
++                className="flex items-center justify-between gap-2 cursor-pointer px-3 py-1.5"
++                onClick={() => {
++                  if (hasUrl) window.open(v.cognigyAgentUrl, '_blank', 'noopener,noreferrer');
++                }}
++              >
++                <span className="text-sm font-normal leading-3 text-[#000000] [font-family:'Geist',sans-serif]">
++                  {formatCreatedOn(v.publishedDatetimeUTC)}
++                </span>
++                <Eye className="h-4 w-4 shrink-0 text-gray-500" />
++              </DropdownMenuItem>
++            );
++          }
++
++          // AC-4: no access to this row's project → disabled + tooltip. Row
++          // keeps today's exact format (date + icon); the reason lives only
++          // in the tooltip, not as new row text.
++          if (hasUrl && !hasAccess) {
++            return (
++              <Tooltip key={key}>
++                <TooltipTrigger asChild>
++                  <span aria-label={NO_ACCESS_TOOLTIP} className="block">
++                    <DropdownMenuItem
++                      disabled
++                      className="flex items-center justify-between gap-2 px-3 py-1.5 cursor-not-allowed"
++                    >
++                      <span className="text-sm font-normal leading-3 text-gray-400 [font-family:'Geist',sans-serif]">
++                        {formatCreatedOn(v.publishedDatetimeUTC)}
++                      </span>
++                      <Eye className="h-4 w-4 shrink-0 text-gray-300" />
++                    </DropdownMenuItem>
++                  </span>
++                </TooltipTrigger>
++                <TooltipContent className="max-w-[300px]">{NO_ACCESS_TOOLTIP}</TooltipContent>
++              </Tooltip>
++            );
++          }
++
++          // Has access (or hasUrl is false — existing out-of-scope behavior).
+           return (
+             <DropdownMenuItem
+-              key={`${v.publishedDatetimeUTC}-${v.projectId}-${idx}`}
++              key={key}
+               disabled={!hasUrl}
+               className="flex items-center justify-between gap-2 cursor-pointer px-3 py-1.5"
+               onClick={() => {
+@@ -82,6 +233,18 @@
+           );
+         })}
+       </DropdownMenuContent>
+-    </DropdownMenu>
++      </DropdownMenu>
++      {membershipCheckFailed && (
++        <Tooltip>
++          <TooltipTrigger asChild>
++            <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-600">
++              <AlertTriangle className="h-3.5 w-3.5" />
++              Unverified access
++            </span>
++          </TooltipTrigger>
++          <TooltipContent className="max-w-[300px]">{UNVERIFIED_TOOLTIP}</TooltipContent>
++        </Tooltip>
++      )}
++    </span>
+   );
+ }
+--- a/src/lib/registry/components/view-ai-agent-header.tsx	2026-07-03 19:04:17.972194500 +0530
++++ b/src/lib/registry/components/view-ai-agent-header.tsx	2026-07-03 19:05:51.054527600 +0530
+@@ -21,6 +21,7 @@
+ import type { DisplayStatus } from './view-ai-agent-utils';
+ import type { FlowIntentType } from '@/services/agentic-flow-list-types';
+ import type { PublishedMetadata } from '@/services/agentic-flow-types';
++import type { CognigyProject } from '@/services/cognigy-projects-service';
+ import { PublishedVersionsChip } from './view-ai-agent-published-versions';
+ 
+ export type AgentView = 'flow' | 'textual';
+@@ -69,6 +70,14 @@
+   activeView: AgentView;
+   onViewChange: (view: AgentView) => void;
+   publishedVersions: PublishedMetadata[];
++  /**
++   * CSA-86274: the current user's AI Agents project memberships — the same
++   * list already fetched to populate `projectOptions` above, reused here to
++   * gate the "Open published AI agent" control per version's project.
++   */
++  myProjects: CognigyProject[];
++  /** CSA-86274 AC-7: true when the memberships fetch itself failed (fail open). */
++  membershipCheckFailed?: boolean;
+ }
+ 
+ // All status badges use the project's blue chip styling. Failed keeps red
+@@ -113,6 +122,8 @@
+   activeView,
+   onViewChange,
+   publishedVersions,
++  myProjects,
++  membershipCheckFailed = false,
+ }: Readonly<ViewAgentHeaderProps>) {
+   const showPublishedDate = status === 'Published' && Boolean(publishedDate);
+   const titlePrefix = intentType ?? 'Intent';
+@@ -312,7 +323,11 @@
+                   </span>
+                 )}
+               </span>
+-              <PublishedVersionsChip versions={publishedVersions} />
++              <PublishedVersionsChip
++                versions={publishedVersions}
++                myProjects={myProjects}
++                membershipCheckFailed={membershipCheckFailed}
++              />
+             </span>
+           </div>
+ 
+--- a/src/lib/registry/components/view-ai-agent.tsx	2026-07-03 19:04:19.304916000 +0530
++++ b/src/lib/registry/components/view-ai-agent.tsx	2026-07-03 19:06:19.668520700 +0530
+@@ -87,6 +87,11 @@
+   // "configure your API key" message. Stays false on a verified key, an absent
+   // flag, or a failed check — those keep the default "no projects" tooltip.
+   const [cognigyKeyNotConfigured, setCognigyKeyNotConfigured] = useState(false);
++  // CSA-86274 AC-7: true only when the fetchCognigyProjects() call itself
++  // rejected (network/API error) — NOT true just because `projects` is
++  // empty. Drives the "Unverified access" fail-open state on the Open
++  // published AI agent control, distinct from a genuine zero-projects result.
++  const [projectsFetchFailed, setProjectsFetchFailed] = useState(false);
+   const [activeView, setActiveView] = useState<AgentView>('flow');
+   const [agentData, setAgentData] = useState<AgenticFlowApiResponse | null>(null);
+   // Editable working copy of the fetched response. Textual-view inputs report
+@@ -219,11 +224,15 @@
+           setSelectedProject((current) => current || list[0].name);
+         }
+         setProjectsLoaded(true);
++        setProjectsFetchFailed(false);
+       })
+       .catch((error) => {
+         if (cancelled) return;
+         console.error('Failed to fetch Cognigy projects:', error);
+         setProjectsLoaded(true);
++        // CSA-86274 AC-7: fetch failed — fail open on the access check rather
++        // than treating the resulting empty `projects` array as "no access".
++        setProjectsFetchFailed(true);
+       });
+     return () => {
+       cancelled = true;
+@@ -702,6 +711,8 @@
+         saving={saving}
+         activeView={activeView}
+         onViewChange={handleViewChange}
++        myProjects={projects}
++        membershipCheckFailed={projectsFetchFailed}
+       />
+ 
+       {saveError != null && loadError == null && (
